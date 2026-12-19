@@ -1,4 +1,4 @@
-const CACHE_NAME = 'calicorie-v3.186';
+const CACHE_NAME = 'calicorie-v3.187';
 const urlsToCache = [
   './',
   './index.html',

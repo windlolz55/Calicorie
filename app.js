@@ -4989,7 +4989,7 @@ function selectLogDate(dateStr) {
 function renderLogs() {
     const container = document.getElementById('all-logs');
     const mealTitleMap = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '加餐' };
-    const mealIconMap = { breakfast: 'icon-breakfast.png', lunch: 'icon-lunch.png', dinner: 'icon-dinner.png', snack: 'icon-snack.png' };
+    const mealIconMap = { breakfast: 'icon-breakfast.png?v=3.187', lunch: 'icon-lunch.png?v=3.187', dinner: 'icon-dinner.png?v=3.187', snack: 'icon-snack.png?v=3.187' };
     
     let html = '';
 
