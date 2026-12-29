@@ -1,9 +1,9 @@
 {
-  "install": "sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; for f in *.js; do node --check \"$f\"; done && jq empty manifest.json",
+  "install": "sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; for f in *.js; do node --check \"$f\"; done && jq empty manifest.json package.json",
   "terminals": [
     {
       "name": "Calicorie PWA Server",
-      "command": "python3 -m http.server 8000"
+      "command": "node server.js"
     }
   ]
 }
