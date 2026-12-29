@@ -65,6 +65,8 @@ auth.onAuthStateChanged((user) => {
     if (user) {
         document.getElementById('view-auth').style.display = 'none';
         document.getElementById('main-app').style.display = 'block';
+        const emailLabel = document.getElementById('profile-account-email');
+        if (emailLabel) emailLabel.innerText = user.email || '已登入';
         
         // Setup Firestore listener for this user
         setupFirestoreListener(user.uid);
@@ -86,12 +88,36 @@ document.addEventListener("visibilitychange", () => {
     }
 });
 
+function formatAuthError(error) {
+    const code = error && error.code ? error.code : '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential' || code === 'auth/invalid-login-credentials') {
+        return '密碼輸入錯誤，請重新確認';
+    }
+    if (code === 'auth/weak-password') {
+        return '新密碼強度不足（至少需 6 個字元）';
+    }
+    if (code === 'auth/invalid-email') {
+        return '電子信箱格式不正確';
+    }
+    if (code === 'auth/user-not-found') {
+        return '找不到此電子信箱對應的帳號';
+    }
+    if (code === 'auth/too-many-requests') {
+        return '嘗試次數過多，請稍候幾分鐘再試';
+    }
+    if (code === 'auth/requires-recent-login') {
+        return '為了帳號安全，請先輸入目前密碼或重新登入後再試';
+    }
+    return (error && error.message) ? error.message : '發生未知錯誤';
+}
+
 function handleLogin() {
-    const email = document.getElementById('auth-email').value;
+    const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
     const errorEl = document.getElementById('auth-error');
     
     if (!email || !password) {
+        errorEl.style.color = '#ff4757';
         errorEl.innerText = '請輸入信箱與密碼';
         errorEl.style.display = 'block';
         return;
@@ -100,17 +126,19 @@ function handleLogin() {
     auth.signInWithEmailAndPassword(email, password)
         .then(() => { errorEl.style.display = 'none'; })
         .catch((error) => {
-            errorEl.innerText = error.message;
+            errorEl.style.color = '#ff4757';
+            errorEl.innerText = formatAuthError(error);
             errorEl.style.display = 'block';
         });
 }
 
 function handleSignup() {
-    const email = document.getElementById('auth-email').value;
+    const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
     const errorEl = document.getElementById('auth-error');
     
     if (!email || !password) {
+        errorEl.style.color = '#ff4757';
         errorEl.innerText = '請輸入信箱與密碼';
         errorEl.style.display = 'block';
         return;
@@ -119,9 +147,135 @@ function handleSignup() {
     auth.createUserWithEmailAndPassword(email, password)
         .then(() => { errorEl.style.display = 'none'; })
         .catch((error) => {
-            errorEl.innerText = error.message;
+            errorEl.style.color = '#ff4757';
+            errorEl.innerText = formatAuthError(error);
             errorEl.style.display = 'block';
         });
+}
+
+function handleForgotPassword() {
+    const emailInput = document.getElementById('auth-email');
+    const errorEl = document.getElementById('auth-error');
+    const email = emailInput ? emailInput.value.trim() : '';
+
+    if (!email) {
+        errorEl.style.color = '#ff4757';
+        errorEl.innerText = '請先在上方「電子信箱」欄位輸入您的信箱，再點選寄送重設密碼信';
+        errorEl.style.display = 'block';
+        if (emailInput) emailInput.focus();
+        return;
+    }
+
+    auth.sendPasswordResetEmail(email)
+        .then(() => {
+            errorEl.style.color = 'var(--accent-primary)';
+            errorEl.innerText = '重設密碼信已寄出！請至 ' + email + ' 信箱（含垃圾郵件匣）收信設定新密碼。';
+            errorEl.style.display = 'block';
+        })
+        .catch((error) => {
+            errorEl.style.color = '#ff4757';
+            errorEl.innerText = formatAuthError(error);
+            errorEl.style.display = 'block';
+        });
+}
+
+function openAccountSecurityModal() {
+    const modal = document.getElementById('account-security-modal');
+    if (!modal) return;
+    const user = auth.currentUser;
+    const emailEl = document.getElementById('sec-modal-email');
+    if (emailEl) emailEl.innerText = (user && user.email) ? user.email : '';
+    const curEl = document.getElementById('sec-current-password');
+    const newEl = document.getElementById('sec-new-password');
+    const cfmEl = document.getElementById('sec-confirm-password');
+    const msgEl = document.getElementById('sec-feedback');
+    if (curEl) curEl.value = '';
+    if (newEl) newEl.value = '';
+    if (cfmEl) cfmEl.value = '';
+    if (msgEl) {
+        msgEl.style.display = 'none';
+        msgEl.innerText = '';
+    }
+    modal.style.display = 'flex';
+}
+
+function closeAccountSecurityModal() {
+    const modal = document.getElementById('account-security-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+async function handleChangePasswordSubmit() {
+    const user = auth.currentUser;
+    const msgEl = document.getElementById('sec-feedback');
+    const btn = document.getElementById('btn-submit-password-change');
+    if (!user || !user.email) return;
+
+    const currentPass = document.getElementById('sec-current-password').value;
+    const newPass = document.getElementById('sec-new-password').value;
+    const confirmPass = document.getElementById('sec-confirm-password').value;
+
+    const showMsg = (text, isSuccess) => {
+        if (!msgEl) return;
+        msgEl.style.color = isSuccess ? 'var(--accent-primary)' : '#ff4757';
+        msgEl.innerText = text;
+        msgEl.style.display = 'block';
+    };
+
+    if (!currentPass || !newPass || !confirmPass) {
+        showMsg('請完整填寫目前密碼與兩次新密碼', false);
+        return;
+    }
+    if (newPass.length < 6) {
+        showMsg('新密碼長度至少需要 6 個字元', false);
+        return;
+    }
+    if (newPass !== confirmPass) {
+        showMsg('兩次輸入的新密碼不一致，請重新確認', false);
+        return;
+    }
+
+    const origText = btn ? btn.innerHTML : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="margin-right: 6px;"></i>更新中...';
+    }
+
+    try {
+        const credential = firebase.auth.EmailAuthProvider.credential(user.email, currentPass);
+        await user.reauthenticateWithCredential(credential);
+        await user.updatePassword(newPass);
+        document.getElementById('sec-current-password').value = '';
+        document.getElementById('sec-new-password').value = '';
+        document.getElementById('sec-confirm-password').value = '';
+        showMsg('密碼已成功更新！下次登入請使用新密碼。', true);
+    } catch (error) {
+        showMsg(formatAuthError(error), false);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = origText;
+        }
+    }
+}
+
+async function sendPasswordResetToCurrentUser() {
+    const user = auth.currentUser;
+    const msgEl = document.getElementById('sec-feedback');
+    if (!user || !user.email) return;
+    try {
+        await auth.sendPasswordResetEmail(user.email);
+        if (msgEl) {
+            msgEl.style.color = 'var(--accent-primary)';
+            msgEl.innerText = '已將重設密碼信寄至 ' + user.email + '！請至信箱（含垃圾郵件匣）點擊連結設定新密碼。';
+            msgEl.style.display = 'block';
+        }
+    } catch (error) {
+        if (msgEl) {
+            msgEl.style.color = '#ff4757';
+            msgEl.innerText = formatAuthError(error);
+            msgEl.style.display = 'block';
+        }
+    }
 }
 
 function handleLogout() {
