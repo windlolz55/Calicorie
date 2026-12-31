@@ -111,6 +111,16 @@ function formatAuthError(error) {
     return (error && error.message) ? error.message : '發生未知錯誤';
 }
 
+function resetPendingSyncState() {
+    localMutationSeq = 0;
+    syncedMutationSeq = 0;
+    needsStartupFlush = false;
+    try {
+        localStorage.removeItem('pending_sync_dirty');
+        localStorage.removeItem('pending_sync_owner');
+    } catch (e) {}
+}
+
 function handleLogin() {
     const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
@@ -123,6 +133,7 @@ function handleLogin() {
         return;
     }
     
+    resetPendingSyncState();
     auth.signInWithEmailAndPassword(email, password)
         .then(() => { errorEl.style.display = 'none'; })
         .catch((error) => {
@@ -144,6 +155,7 @@ function handleSignup() {
         return;
     }
     
+    resetPendingSyncState();
     auth.createUserWithEmailAndPassword(email, password)
         .then(() => { errorEl.style.display = 'none'; })
         .catch((error) => {
@@ -288,7 +300,7 @@ function handleLogout() {
         }
 
         const forceClearAndReload = () => {
-            const syncableKeys = ['fitness_profile', 'fitness_logs', 'fitness_daily', 'fitness_routines', 'fitness_templates', 'fitness_routine_plan', 'customFoods', 'foodOverrides', 'favoriteFoodIds', 'fitness_theme', 'hiddenFoodIds', 'customFoodOrder', 'pinnedFoodIds', 'last_updated', 'gemini_api_key'];
+            const syncableKeys = ['fitness_profile', 'fitness_logs', 'fitness_daily', 'fitness_routines', 'fitness_templates', 'fitness_routine_plan', 'customFoods', 'foodOverrides', 'favoriteFoodIds', 'fitness_theme', 'hiddenFoodIds', 'customFoodOrder', 'pinnedFoodIds', 'last_updated', 'gemini_api_key', 'pending_sync_dirty', 'pending_sync_time', 'pending_sync_owner'];
             syncableKeys.forEach(k => localStorage.removeItem(k));
             setTimeout(() => { window.location.reload(true); }, 100);
         };
@@ -303,11 +315,47 @@ function handleLogout() {
 }
 
 let unsubscribeFirestore = null;
+const CLIENT_SESSION_ID = 'cs_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+let localMutationSeq = 0;
+let syncedMutationSeq = 0;
+let needsStartupFlush = (function() {
+    try { return localStorage.getItem('pending_sync_dirty') === '1'; } catch (e) { return false; }
+})();
+let isSavingToFirestore = false;
+let pendingSaveWaiters = [];
+let retrySaveTimer = null;
 
-function saveToFirestore() {
-    const user = auth.currentUser;
-    if (!user) return Promise.resolve();
-    
+function markLocalDirty() {
+    if (!auth || !auth.currentUser) return;
+    localMutationSeq++;
+    try {
+        localStorage.setItem('pending_sync_dirty', '1');
+        localStorage.setItem('pending_sync_owner', CLIENT_SESSION_ID);
+        localStorage.setItem('pending_sync_time', Date.now().toString());
+    } catch (e) {}
+}
+
+function hasPendingLocalSync() {
+    return localMutationSeq > syncedMutationSeq || needsStartupFlush;
+}
+
+function scheduleRetryFirestoreSave() {
+    if (retrySaveTimer) return;
+    retrySaveTimer = setTimeout(() => {
+        retrySaveTimer = null;
+        if (hasPendingLocalSync() && !isSavingToFirestore && auth && auth.currentUser && navigator.onLine !== false) {
+            flushFirestoreSaveQueue();
+        }
+    }, 4000);
+}
+
+window.addEventListener('online', () => {
+    if (hasPendingLocalSync() && !isSavingToFirestore && auth && auth.currentUser) {
+        flushFirestoreSaveQueue();
+    }
+});
+
+function buildFirestorePayload(seqVal) {
     const dataToSave = {
         fitness_profile: JSON.stringify(typeof userProfile !== 'undefined' ? userProfile : {}) || '{}',
         fitness_logs: JSON.stringify(typeof logs !== 'undefined' ? logs : []) || '[]',
@@ -322,21 +370,79 @@ function saveToFirestore() {
         customFoodOrder: JSON.stringify(typeof customFoodOrder !== 'undefined' ? customFoodOrder : {}) || '{}',
         pinnedFoodIds: JSON.stringify(typeof pinnedFoodIds !== 'undefined' ? pinnedFoodIds : []) || '[]',
         fitness_theme: document.body.getAttribute('data-theme') || 'light',
+        last_write_client: CLIENT_SESSION_ID,
+        last_write_seq: seqVal,
         last_updated: firebase.firestore.FieldValue.serverTimestamp()
     };
-    
+
     const localGeminiKey = localStorage.getItem('gemini_api_key');
     if (localGeminiKey) {
         dataToSave.gemini_api_key = localGeminiKey;
     }
-    
-    return db.collection('users').doc(user.uid).set(dataToSave, { merge: true }).catch(err => {
-        console.error("Firestore save failed:", err);
-        alert("雲端存檔失敗：" + err.message + "\n如果您剛好要登出，請稍等2秒再登出，以免中斷上傳。");
+    return dataToSave;
+}
+
+function flushFirestoreSaveQueue() {
+    const user = auth.currentUser;
+    if (!user) {
+        const waiters = pendingSaveWaiters.splice(0);
+        waiters.forEach(w => w.resolve());
+        return;
+    }
+    if (isSavingToFirestore) return;
+
+    isSavingToFirestore = true;
+    const seqAtStart = localMutationSeq;
+    const batchWaiters = pendingSaveWaiters.splice(0);
+    const dataToSave = buildFirestorePayload(seqAtStart);
+
+    db.collection('users').doc(user.uid).set(dataToSave, { merge: true })
+        .then(() => {
+            isSavingToFirestore = false;
+            if (seqAtStart >= syncedMutationSeq) {
+                syncedMutationSeq = seqAtStart;
+            }
+            needsStartupFlush = false;
+            if (localMutationSeq === syncedMutationSeq) {
+                try {
+                    if (!localStorage.getItem('pending_sync_owner') || localStorage.getItem('pending_sync_owner') === CLIENT_SESSION_ID) {
+                        localStorage.setItem('pending_sync_dirty', '0');
+                    }
+                } catch (e) {}
+            }
+            batchWaiters.forEach(w => w.resolve());
+            if (pendingSaveWaiters.length > 0 || localMutationSeq > syncedMutationSeq) {
+                flushFirestoreSaveQueue();
+            }
+        })
+        .catch(err => {
+            isSavingToFirestore = false;
+            console.error("Firestore save failed:", err);
+            if (document.visibilityState === 'visible' && err && err.code === 'permission-denied') {
+                alert("雲端存檔失敗：" + err.message + "\n如果您剛好要登出，請稍等2秒再登出，以免中斷上傳。");
+            }
+            batchWaiters.forEach(w => w.reject(err));
+            if (pendingSaveWaiters.length > 0 || localMutationSeq > seqAtStart) {
+                flushFirestoreSaveQueue();
+            } else {
+                scheduleRetryFirestoreSave();
+            }
+        });
+}
+
+function saveToFirestore() {
+    const user = auth.currentUser;
+    if (!user) return Promise.resolve();
+    if (!hasPendingLocalSync()) {
+        markLocalDirty();
+    }
+    return new Promise((resolve, reject) => {
+        pendingSaveWaiters.push({ resolve, reject });
+        flushFirestoreSaveQueue();
     });
 }
 
-window.setAndSync = function(key, value) {
+window.setAndSync = function(key, value, skipCloudSync = false) {
     try {
         localStorage.setItem(key, value);
         localStorage.setItem('pending_sync_time', Date.now().toString());
@@ -345,24 +451,102 @@ window.setAndSync = function(key, value) {
     }
     const syncableKeys = ['fitness_profile', 'fitness_logs', 'fitness_daily', 'fitness_routines', 'fitness_templates', 'fitness_routine_plan', 'customFoods', 'foodOverrides', 'favoriteFoodIds', 'fitness_theme', 'hiddenFoodIds', 'customFoodOrder', 'pinnedFoodIds', 'gemini_api_key'];
     if (syncableKeys.includes(key) && auth.currentUser) {
-        return saveToFirestore();
+        markLocalDirty();
+        if (!skipCloudSync) {
+            return saveToFirestore();
+        }
     }
     return Promise.resolve();
 };
+
+// 同瀏覽器多開分頁時即時同步 localStorage 變更至背景分頁記憶體，避免切分頁顯示舊資料或用舊資料覆蓋雲端
+window.addEventListener('storage', (e) => {
+    if (!e.key || e.newValue === null) return;
+    let needRefreshUI = false;
+    let needRebuildFoods = false;
+    try {
+        if (e.key === 'fitness_logs') {
+            logs = JSON.parse(e.newValue) || [];
+            needRefreshUI = true;
+        } else if (e.key === 'fitness_daily') {
+            dailyData = JSON.parse(e.newValue) || {};
+            needRefreshUI = true;
+        } else if (e.key === 'fitness_profile') {
+            userProfile = JSON.parse(e.newValue) || userProfile;
+            needRefreshUI = true;
+        } else if (e.key === 'customFoods') {
+            customFoods = JSON.parse(e.newValue) || [];
+            needRebuildFoods = true;
+        } else if (e.key === 'foodOverrides') {
+            foodOverrides = JSON.parse(e.newValue) || {};
+            needRebuildFoods = true;
+        } else if (e.key === 'favoriteFoodIds') {
+            favoriteFoodIds = JSON.parse(e.newValue) || [];
+            needRebuildFoods = true;
+        } else if (e.key === 'hiddenFoodIds') {
+            hiddenFoodIds = JSON.parse(e.newValue) || [];
+            needRebuildFoods = true;
+        } else if (e.key === 'customFoodOrder') {
+            customFoodOrder = JSON.parse(e.newValue) || {};
+            needRebuildFoods = true;
+        } else if (e.key === 'pinnedFoodIds') {
+            pinnedFoodIds = JSON.parse(e.newValue) || [];
+            needRebuildFoods = true;
+        }
+    } catch (err) {
+        console.warn('Cross-tab storage parse error:', err);
+    }
+
+    if (needRebuildFoods) {
+        if (typeof rebuildFoodDatabase === 'function') rebuildFoodDatabase();
+        const foodDbModal = document.getElementById('food-db-modal');
+        if (foodDbModal && !foodDbModal.classList.contains('hidden') && typeof renderDBContent === 'function') {
+            const searchEl = document.getElementById('food-search-input');
+            renderDBContent(searchEl ? searchEl.value : '');
+        }
+        needRefreshUI = true;
+    }
+    if (needRefreshUI) {
+        if (typeof calculateTargets === 'function') calculateTargets();
+        if (typeof setupProfile === 'function') setupProfile();
+        if (typeof updateDashboard === 'function') updateDashboard();
+        if (typeof renderLogs === 'function') renderLogs();
+        if (typeof renderWorkout === 'function') renderWorkout();
+        if (typeof updateDailyData === 'function') updateDailyData();
+    }
+});
 
 function setupFirestoreListener(uid) {
     if (typeof unsubscribeFirestore === 'function') unsubscribeFirestore();
     
     unsubscribeFirestore = db.collection('users').doc(uid).onSnapshot({ includeMetadataChanges: true }, (doc) => {
         if (doc.exists) {
-            // 只有「本裝置自己的 write 反射回來」才忽略，真正從其他裝置來的更新一定要套用
+            // 1. 本機尚在 pending 佇列中的寫入反射直接略過
             if (doc.metadata.hasPendingWrites) {
                 console.log("Own write reflection. Skipping to avoid overwrite loop.");
                 return;
             }
 
+            // 2. 若本頁仍有尚未上傳完成的本機修改（例如剛修改完就切換分頁導致連線重訂），
+            //    絕不可用雲端舊快照覆蓋記憶體，並自動觸發補傳最新狀態
+            if (hasPendingLocalSync()) {
+                console.log("Local unsynced changes pending. Protecting local state and flushing to cloud.");
+                if (!isSavingToFirestore) {
+                    flushFirestoreSaveQueue();
+                }
+                return;
+            }
+
             const data = doc.data();
+
+            // 3. 若此快照就是本頁自己剛送出的寫入 ACK 回呼，記憶體已是最新，直接略過以免舊批次倒灌
+            if (data.last_write_client === CLIENT_SESSION_ID &&
+                (typeof data.last_write_seq !== 'number' || data.last_write_seq <= localMutationSeq)) {
+                return;
+            }
+
             let changed = false;
+            let foodDbChanged = false;
             
             // Compare and update only if different from current memory state
             const currentProfileStr = JSON.stringify(typeof userProfile !== 'undefined' ? userProfile : {});
@@ -404,6 +588,7 @@ function setupFirestoreListener(uid) {
             const currentCustomFoodsStr = JSON.stringify(typeof customFoods !== 'undefined' ? customFoods : []);
             if (data.customFoods && data.customFoods !== currentCustomFoodsStr) {
                 customFoods = JSON.parse(data.customFoods);
+                foodDbChanged = true;
                 changed = true;
             }
             
@@ -435,9 +620,17 @@ function setupFirestoreListener(uid) {
             if (data.foodOverrides && data.foodOverrides !== currentFoodOverridesStr) {
                 try {
                     foodOverrides = JSON.parse(data.foodOverrides);
-                    if (typeof applyFoodOverrides === 'function') applyFoodOverrides();
+                    foodDbChanged = true;
                     changed = true;
                 } catch(e) { console.error('Error parsing foodOverrides:', e); }
+            }
+
+            if (foodDbChanged) {
+                if (typeof rebuildFoodDatabase === 'function') {
+                    rebuildFoodDatabase();
+                } else if (typeof applyFoodOverrides === 'function') {
+                    applyFoodOverrides();
+                }
             }
             
             // Best-effort save to localStorage (bypass quota crashes)
@@ -478,6 +671,11 @@ function setupFirestoreListener(uid) {
                 if (typeof renderLogs === 'function') renderLogs();
                 if (typeof renderWorkout === 'function') renderWorkout();
                 if (typeof updateDailyData === 'function') updateDailyData();
+                const foodDbModal = document.getElementById('food-db-modal');
+                if (foodDbModal && !foodDbModal.classList.contains('hidden') && typeof renderDBContent === 'function') {
+                    const searchEl = document.getElementById('food-search-input');
+                    renderDBContent(searchEl ? searchEl.value : '');
+                }
             }
             
         } else {
@@ -506,10 +704,20 @@ window.manualSync = async function() {
                 fitnessRoutinePlan = (data.fitness_routine_plan ? JSON.parse(data.fitness_routine_plan) : null) || { mode: 'none' };
                 customFoods = (data.customFoods ? JSON.parse(data.customFoods) : null) || [];
                 favoriteFoodIds = (data.favoriteFoodIds ? JSON.parse(data.favoriteFoodIds) : null) || [];
+                hiddenFoodIds = (data.hiddenFoodIds ? JSON.parse(data.hiddenFoodIds) : null) || [];
+                customFoodOrder = (data.customFoodOrder ? JSON.parse(data.customFoodOrder) : null) || {};
                 pinnedFoodIds = (data.pinnedFoodIds ? JSON.parse(data.pinnedFoodIds) : null) || [];
                 foodOverrides = (data.foodOverrides ? JSON.parse(data.foodOverrides) : null) || {};
-                if (typeof applyFoodOverrides === 'function') applyFoodOverrides();
+                if (typeof rebuildFoodDatabase === 'function') {
+                    rebuildFoodDatabase();
+                } else if (typeof applyFoodOverrides === 'function') {
+                    applyFoodOverrides();
+                }
                 
+                syncedMutationSeq = localMutationSeq;
+                needsStartupFlush = false;
+                try { localStorage.setItem('pending_sync_dirty', '0'); } catch (e) {}
+
                 const keys = ['fitness_profile', 'fitness_logs', 'fitness_daily', 'fitness_routines', 'fitness_templates', 'fitness_routine_plan', 'customFoods', 'foodOverrides', 'favoriteFoodIds', 'fitness_theme', 'hiddenFoodIds', 'customFoodOrder', 'pinnedFoodIds', 'gemini_api_key'];
                 keys.forEach(k => {
                     try { if (data[k]) localStorage.setItem(k, data[k]); } catch(e) {}
@@ -607,20 +815,14 @@ function getAssignableCategories() {
 }
 window.getAssignableCategories = getAssignableCategories;
 
-// Load Custom Foods
-let customFoods = JSON.parse(localStorage.getItem('customFoods')) || [];
-foodDatabase.foods = [...customFoods, ...foodDatabase.foods];
-
-// Backup original builtin foods for restoring default
+// Backup original builtin foods BEFORE merging customFoods (prevent custom foods from being treated as builtins)
 const originalBuiltinFoods = foodDatabase.foods.map(f => ({
-    id: f.id,
-    categoryId: f.categoryId,
-    cals: f.cals,
-    macros: { ...(f.macros || {}) },
-    weightPerServing: f.weightPerServing
+    ...f,
+    macros: { ...(f.macros || {}) }
 }));
 
-// Load Food Overrides
+// Load Custom Foods & Food Overrides
+let customFoods = JSON.parse(localStorage.getItem('customFoods')) || [];
 let foodOverrides = JSON.parse(localStorage.getItem('foodOverrides')) || {};
 
 function applyFoodOverrides() {
@@ -630,12 +832,12 @@ function applyFoodOverrides() {
         if (foodOverrides[food.id]) {
             const ov = foodOverrides[food.id];
             const orig = originalBuiltinFoods.find(o => o.id === food.id);
-            if (orig && orig.categoryId === 'drink' && ['egg', 'breakfast', 'store', 'cheat'].includes(ov.categoryId)) {
+            if (orig && !ov.manualEdit && orig.categoryId === 'drink' && ['egg', 'breakfast', 'store', 'cheat'].includes(ov.categoryId)) {
                 ov.categoryId = 'drink';
                 ovUpdated = true;
             }
-            // 若內建食物的 override 仍是舊版四捨五入整數快照，升級為小數點後1位精確值
-            if (orig && ov.macros &&
+            // 若內建食物的 override 仍是舊版四捨五入整數快照（且非使用者手動編輯），升級為小數點後1位精確值
+            if (orig && !ov.manualEdit && ov.macros &&
                 Number.isInteger(ov.macros.p) && Number.isInteger(ov.macros.c) && Number.isInteger(ov.macros.f) &&
                 (!Number.isInteger(orig.macros.p) || !Number.isInteger(orig.macros.c) || !Number.isInteger(orig.macros.f)) &&
                 Math.abs(ov.macros.p - orig.macros.p) <= 1.2 &&
@@ -673,7 +875,20 @@ function applyFoodOverrides() {
         try { localStorage.setItem('foodOverrides', JSON.stringify(foodOverrides)); } catch(e) {}
     }
 }
-applyFoodOverrides();
+
+function rebuildFoodDatabase() {
+    const safeCustom = Array.isArray(customFoods) ? customFoods : [];
+    const customIds = new Set(safeCustom.map(f => f.id));
+    const clonedBuiltins = originalBuiltinFoods
+        .filter(f => !customIds.has(f.id))
+        .map(f => ({
+            ...f,
+            macros: { ...(f.macros || {}) }
+        }));
+    foodDatabase.foods = [...safeCustom, ...clonedBuiltins];
+    applyFoodOverrides();
+}
+rebuildFoodDatabase();
 
 function recalcLogsWithFoodDB(shouldSync = true) {
     if (!Array.isArray(logs) || logs.length === 0) return false;
@@ -1527,6 +1742,7 @@ function handleWorkoutNoteInput(val) {
     } catch(e) {
         console.warn('localStorage setItem failed:', e);
     }
+    markLocalDirty();
     
     const statusEl = document.getElementById('workout-note-status');
     if (statusEl) {
@@ -3480,7 +3696,7 @@ window.confirmBatchMoveCategory = function(targetCatId) {
     });
 
     if (customChanged) {
-        setAndSync('customFoods', JSON.stringify(customFoods));
+        setAndSync('customFoods', JSON.stringify(customFoods), true);
     }
     setAndSync('foodOverrides', JSON.stringify(foodOverrides));
     if (typeof triggerAutoSync === 'function') triggerAutoSync();
@@ -3519,10 +3735,12 @@ window.deleteSelectedFoodDbItems = function() {
         }
     });
 
-    if (customChanged) {
+    if (customChanged && hiddenChanged) {
+        setAndSync('customFoods', JSON.stringify(customFoods), true);
+        setAndSync('hiddenFoodIds', JSON.stringify(hiddenFoodIds));
+    } else if (customChanged) {
         setAndSync('customFoods', JSON.stringify(customFoods));
-    }
-    if (hiddenChanged) {
+    } else if (hiddenChanged) {
         setAndSync('hiddenFoodIds', JSON.stringify(hiddenFoodIds));
     }
     if (customChanged || hiddenChanged) {
@@ -3664,7 +3882,7 @@ window.restoreHistoryLogToCustom = function(idx) {
         icon: 'fluent-emoji-flat:memo'
     };
 
-    customFoods.push(newFood);
+    customFoods.unshift(newFood);
     foodDatabase.foods.unshift(newFood);
     setAndSync('customFoods', JSON.stringify(customFoods));
     if (typeof triggerAutoSync === 'function') triggerAutoSync();
@@ -3774,7 +3992,7 @@ function saveSelectedFoodNote(noteVal) {
         const cItem = customFoods.find(f => f.id === selectedFood.id);
         if (cItem) {
             cItem.note = noteVal;
-            setAndSync('customFoods', JSON.stringify(customFoods));
+            setAndSync('customFoods', JSON.stringify(customFoods), true);
         }
     }
 
@@ -3802,6 +4020,7 @@ function saveSelectedFoodNote(noteVal) {
             const val = noteInput.value;
             selectedFood.note = val;
             updateFoodNoteBtnStyle(Boolean(val.trim()), true);
+            markLocalDirty();
 
             const statusEl = document.getElementById('food-note-save-status');
             if (statusEl) {
@@ -3960,7 +4179,7 @@ window.saveFoodNutritionEdit = function() {
         }
     }
     
-    // 如果屬於 customFoods，也一併更新
+    // 如果屬於 customFoods，先寫入本機暫緩觸發雲端，待 foodOverrides 一併更新後單次上傳
     if (selectedFood.id.startsWith('cf_') || customFoods.some(f => f.id === selectedFood.id)) {
         const cItem = customFoods.find(f => f.id === selectedFood.id);
         if (cItem) {
@@ -3972,17 +4191,18 @@ window.saveFoodNutritionEdit = function() {
             if (targetCat && (!cItem.icon || cItem.icon === 'fluent-emoji-flat:memo' || cItem.icon === '❤️')) {
                 cItem.icon = targetCat.icon || cItem.icon;
             }
-            setAndSync('customFoods', JSON.stringify(customFoods));
+            setAndSync('customFoods', JSON.stringify(customFoods), true);
         }
     }
     
-    // 記錄到 foodOverrides 以持久化取代
+    // 記錄到 foodOverrides 以持久化取代，並標記 manualEdit 防止被舊版快照遷移誤還原
     if (!foodOverrides) foodOverrides = {};
     foodOverrides[selectedFood.id] = {
         ...(foodOverrides[selectedFood.id] || {}),
         ...(nameChanged || (foodOverrides[selectedFood.id] && foodOverrides[selectedFood.id].name) ? { name: newName } : {}),
         cals: safeCals,
         macros: { p: safePro, c: safeCarb, f: safeFat },
+        manualEdit: true,
         ...(weightPerServing ? { weightPerServing } : {}),
         ...(newCategory ? { categoryId: newCategory } : {}),
         ...(typeof selectedFood.note === 'string' ? { note: selectedFood.note } : {})
@@ -4324,6 +4544,8 @@ function removeCartItem(index) {
 function commitCart() {
     if(currentCart.length > 0) {
         logs.unshift(...currentCart.reverse());
+        currentCart = [];
+        updateCartUI();
         setAndSync('fitness_logs', JSON.stringify(logs));
         if (typeof triggerAutoSync === 'function') triggerAutoSync();
         renderLogs();
@@ -5143,7 +5365,7 @@ function selectLogDate(dateStr) {
 function renderLogs() {
     const container = document.getElementById('all-logs');
     const mealTitleMap = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '加餐' };
-    const mealIconMap = { breakfast: 'icon-breakfast.png?v=3.188', lunch: 'icon-lunch.png?v=3.188', dinner: 'icon-dinner.png?v=3.188', snack: 'icon-snack.png?v=3.188' };
+    const mealIconMap = { breakfast: 'icon-breakfast.png?v=3.190', lunch: 'icon-lunch.png?v=3.190', dinner: 'icon-dinner.png?v=3.190', snack: 'icon-snack.png?v=3.190' };
     
     let html = '';
 
@@ -5819,13 +6041,11 @@ function saveCustomFood() {
         icon: catObj ? catObj.icon : 'fluent-emoji-flat:memo'
     };
 
-    // Save to local custom foods
-    customFoods.push(newFood);
+    // Save to local custom foods (unshift so order matches foodDatabase.foods)
+    customFoods.unshift(newFood);
+    foodDatabase.foods.unshift(newFood);
     setAndSync('customFoods', JSON.stringify(customFoods));
     if (typeof triggerAutoSync === 'function') triggerAutoSync();
-    
-    // Inject into runtime database at the top
-    foodDatabase.foods.unshift(newFood);
     
     // Reset form
     document.getElementById('cf-name').value = '';
